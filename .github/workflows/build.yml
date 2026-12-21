@@ -1,0 +1,35 @@
+name: Build Pause
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  iphone:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build iPhone App
+        run: |
+          xcodebuild -project Pause.xcodeproj \
+            -target Pause \
+            -configuration Release \
+            -sdk iphoneos \
+            ARCHS=arm64 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CONFIGURATION_BUILD_DIR="$RUNNER_TEMP/products" build
+
+          mkdir Payload
+          ditto "$RUNNER_TEMP/products/Pause.app" Payload/Pause.app
+          zip -qry Pause.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Pause-iPhone
+          path: Pause.ipa
