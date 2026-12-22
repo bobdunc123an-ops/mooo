@@ -114,6 +114,11 @@ struct PauseShortcuts: AppShortcutsProvider {
 @main
 @MainActor
 struct PauseApp: App {
+    @State private var inbox = false
+    @State private var pending: [SafariPost] = []
+    @UIApplicationDelegateAdaptor(RescueDelegate.self) private var rescueDelegate
+    @State private var lifeline = false
+    @AppStorage("instagramDMOnly") private var dmOnly = false
     @State private var posting = false
     @StateObject private var router = PauseRouter.shared
     @StateObject private var limits = DailyLimits()
@@ -130,14 +135,23 @@ struct PauseApp: App {
                 ZStack {
                     Color(red: 0.06, green: 0.18, blue: 0.16).ignoresSafeArea()
                     VStack(alignment: .leading, spacing: 16) {
-                        Label("PAUSE", systemImage: "pause.fill").tracking(3).bold().foregroundStyle(.mint)
+                        HStack {
+                            Label("PAUSE", systemImage: "pause.fill").tracking(3).bold().foregroundStyle(.mint)
+                            Spacer()
+                            Button("Lifeline", systemImage: "lifepreserver") { lifeline = true }
+                        }
                         Spacer()
                         Text("What are you\nhere for?").font(.system(size: 39, weight: .bold, design: .rounded))
                             .padding(.bottom, 16)
-                        service("Instagram", "Reels, ads & suggestions filtered", "camera", "www.instagram.com")
+                        service(dmOnly ? "Instagram DMs" : "Instagram", dmOnly ? "Inbox and existing conversations" : "Reels, ads & suggestions filtered", dmOnly ? "bubble.left.and.bubble.right" : "camera", "www.instagram.com")
+                        Toggle("Instagram DMs only", isOn: $dmOnly)
+                            .font(.subheadline.weight(.medium)).tint(.mint).padding(.horizontal, 6)
                         service("YouTube", "Shorts filter", "play.rectangle", "m.youtube.com")
                         service("X", "15-second wait · 2-minute sessions", "hourglass", "x.com")
-                        Button("Post Mode", systemImage: "square.and.arrow.up") { posting = true }.buttonStyle(.bordered)
+                        HStack {
+                            Button("Post Mode", systemImage: "square.and.arrow.up") { posting = true }
+                            Button("Safari", systemImage: "safari") { inbox = true }
+                        }.buttonStyle(.bordered)
                         Text("Tap with two fingers for controls or to return here.")
                             .font(.footnote).foregroundStyle(.white.opacity(0.7))
                         Spacer()
@@ -147,12 +161,41 @@ struct PauseApp: App {
                     Browser(host: host).id(host)
                 }
             }.tint(.mint)
+            .sheet(isPresented: $inbox, onDismiss: { pending = [] }) { SafariInbox(pending: $pending) }
             .sheet(isPresented: $posting) { PostPanel().environmentObject(limits) }
             .onChange(of: router.path) { _, path in if !path.isEmpty { posting = false } }
             .environmentObject(limits)
             #if SCREEN_LOCK
             .onReceive(pulse) { _ in if phase == .active { ShieldControl.reconcile() } }
             #endif
+            .onOpenURL { url in
+                if url.scheme == "pauserescue83921", url.host == "batch",
+                   url.absoluteString.count < 1024,
+                   let paths = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "posts" })?.value {
+                    let rows = paths.components(separatedBy: ",").map { SafariPost(path: $0, text: "") }
+                    if SafariPost.valid(rows) {
+                        posting = false
+                        pending = rows
+                        inbox = true
+                    }
+                }
+                if url.scheme == "pauserescue83921" && url.host == "exit" { Rescue.exit() }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .init(Rescue.id))) { _ in
+                posting = false
+                lifeline = false
+            }
+            .alert("Instagram Lifeline", isPresented: $lifeline) {
+                Button("Enable reminders") {
+                    Task {
+                        _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
+                    }
+                }
+                Button("Stop Lifeline") { Task { await Rescue.stop() } }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Enable notifications, then add Start Instagram Lifeline and Stop Instagram Lifeline to Instagram’s open and close automations in Shortcuts.")
+            }
             .onAppear { sample() }
             .onChange(of: phase) { _, _ in sample() }
             .onChange(of: router.path) { _, _ in sample() }
@@ -185,6 +228,7 @@ struct Browser: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
     @State private var controls = false
+    @AppStorage("instagramDMOnly") private var dmOnly = false
     @AppStorage("hideExplore") private var hideExplore = false
     @AppStorage("hideInstagramTabs") private var hideTabs = false
 
@@ -215,7 +259,7 @@ struct Browser: View {
                 web?.stopLoading()
             }
         } else {
-        Page(host: host, web: $web, failure: $failure, controls: $controls, hideTabs: hideTabs, hideExplore: hideExplore)
+        Page(host: host, web: $web, failure: $failure, controls: $controls, hideTabs: hideTabs, hideExplore: hideExplore, inboxOnly: dmOnly && host == "www.instagram.com")
             .background(backdrop.ignoresSafeArea())
             .toolbar(.hidden, for: .navigationBar)
             .accessibilityAction(named: Text("Pause controls")) { controls = true }
@@ -232,18 +276,32 @@ struct Browser: View {
                 }
                 Button("Reload") {
                     guard let web else { return }
-                    if web.url == nil { web.load(URLRequest(url: URL(string: "https://" + host)!)) }
+                    if web.url == nil { web.load(URLRequest(url: dmOnly && host == "www.instagram.com" ? Page.inbox : URL(string: "https://" + host)!)) }
                     else { web.reload() }
                 }
                 if host == "www.instagram.com" {
+                    if dmOnly {
+                        Button("Return to inbox") { web?.load(URLRequest(url: Page.inbox)) }
+                    } else {
                     Button(hideExplore ? "Show Explore" : "Hide Explore") { hideExplore.toggle() }
                     Button(hideTabs ? "Show Instagram tabs" : "Hide Instagram tabs") { hideTabs.toggle() }
+                    }
                 }
                 Button("Return to Pause") { dismiss() }
                 Button("Cancel", role: .cancel) {}
             }
             .alert("Page unavailable", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
-                Button("OK") { failure = nil }
+                if host == "x.com" {
+                    Button("Retry X") {
+                        web?.load(URLRequest(url: URL(string: "https://x.com/")!, cachePolicy: .reloadIgnoringLocalCacheData))
+                    }
+                    Button("Open X sign-in") {
+                        web?.load(URLRequest(url: URL(string: "https://x.com/i/flow/login")!, cachePolicy: .reloadIgnoringLocalCacheData))
+                    }
+                    Button("Return to Pause", role: .cancel) { dismiss() }
+                } else {
+                    Button("OK") { failure = nil }
+                }
             } message: { Text(failure ?? "") }
         }
     }
@@ -257,6 +315,43 @@ struct Page: UIViewRepresentable {
     @Binding var controls: Bool
     let hideTabs: Bool
     let hideExplore: Bool
+    let inboxOnly: Bool
+    static let inbox = URL(string: "https://www.instagram.com/direct/inbox/")!
+    static let inboxScript = #"""
+(() => {
+  if (window !== top || !/^(www\.|m\.)?instagram\.com$/.test(location.hostname)) return;
+  const inbox = 'https://www.instagram.com/direct/inbox/';
+  const chat = p => /^\/direct\/(?:inbox|t\/[\w.-]+)\/?$/.test(p);
+  const auth = p => /^\/(?:accounts\/(?:login|onetap|two_factor|confirm_email|password|suspended)|challenge|checkpoint|auth_platform|privacy\/consent|consent)(?:\/|$)/.test(p);
+  const safe = u => u.protocol==='https:' && /^(www\.|m\.)?instagram\.com$/.test(u.hostname) && (chat(u.pathname)||auth(u.pathname));
+  const style = document.createElement('style');
+  style.textContent = `
+    html[data-inbox-mode] :is(a[href="/"],a[href^="/explore"],a[href^="/stories/"],a[href^="/reels"],a[href^="/direct/new"],a[href^="/direct/requests"],a[href^="/accounts/activity"],[aria-label="New message" i],[aria-label="Compose" i],nav:has(a[href="/"]):has(a[href^="/explore"]),[role="navigation"]:has(a[href="/"]):has(a[href^="/reels"])) {display:none!important}
+    html[data-inbox-mode] :is(button,[role="button"]):has([aria-label="New message" i]) {display:none!important}
+  `;
+  let redirecting = false;
+  function check(){
+    if (!document.documentElement) return;
+    if (!style.isConnected) document.documentElement.append(style);
+    document.documentElement.toggleAttribute('data-inbox-mode',chat(location.pathname));
+    if (!safe(location) && !redirecting) {
+      redirecting=true;
+      document.documentElement.style.visibility='hidden';
+      location.replace(inbox);
+    }
+  }
+  document.addEventListener('click',e=>{
+    const a=e.target.closest?.('a[href]');
+    if (!a || safe(new URL(a.href,location.href))) return;
+    e.preventDefault();e.stopImmediatePropagation();
+    if (a.getAttribute('href')==='/' && chat(location.pathname)) location.replace(inbox);
+  },true);
+  addEventListener('popstate',check);
+  addEventListener('pageshow',check);
+  check();setInterval(check,150);
+})();
+"""#
+
 
     func makeCoordinator() -> Delegate { Delegate(self) }
 
@@ -270,7 +365,7 @@ struct Page: UIViewRepresentable {
             DispatchQueue.main.async { failure = "Filter.js is missing from the app bundle." }
             return WKWebView()
         }
-        config.userContentController.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .defaultClient))
+        config.userContentController.addUserScript(WKUserScript(source: inboxOnly ? Page.inboxScript : script, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .defaultClient))
         let view = WKWebView(frame: .zero, configuration: config)
         view.navigationDelegate = context.coordinator
         view.isOpaque = false
@@ -285,7 +380,7 @@ struct Page: UIViewRepresentable {
         view.addGestureRecognizer(tap)
         view.allowsBackForwardNavigationGestures = true
         DispatchQueue.main.async { web = view }
-        let start = host == "x.com" ? "https://x.com/home" : "https://" + host
+        let start = inboxOnly ? Page.inbox.absoluteString : "https://" + host + "/"
         view.load(URLRequest(url: URL(string: start)!))
         return view
     }
@@ -305,6 +400,25 @@ struct Page: UIViewRepresentable {
 
     @MainActor final class Delegate: NSObject, WKNavigationDelegate, UIGestureRecognizerDelegate {
         var page: Page
+        private var committed = false
+        private var retried = false
+        private var generation = 0
+
+        func webView(_ view: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            generation += 1
+        }
+
+        func webView(_ view: WKWebView, didCommit navigation: WKNavigation!) {
+            committed = true
+            generation += 1
+        }
+
+        func webViewWebContentProcessDidTerminate(_ view: WKWebView) {
+            committed = false
+            generation += 1
+            page.failure = "The web page stopped responding. Please reload it."
+        }
+
         @objc func showControls() { page.controls = true }
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                                shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
@@ -312,7 +426,7 @@ struct Page: UIViewRepresentable {
             applyTabs(webView)
         }
         func applyTabs(_ view: WKWebView) {
-            guard page.host == "www.instagram.com" else { return }
+            guard page.host == "www.instagram.com", !page.inboxOnly else { return }
             let script = """
             (() => {
               document.documentElement.toggleAttribute('data-pause-explore', \(page.hideExplore ? "true" : "false"));
@@ -367,6 +481,21 @@ struct Page: UIViewRepresentable {
             guard let url = action.request.url, url.scheme == "https", let host = url.host?.lowercased() else {
                 decisionHandler(.cancel); return
             }
+            if page.inboxOnly {
+                let path = url.path
+                let allowedHost = ["www.instagram.com", "instagram.com", "m.instagram.com"].contains(host)
+                let chat = path.range(of: #"^/direct/(inbox|t/[\w.-]+)/?$"#, options: .regularExpression) != nil
+                let auth = path.range(of: #"^/(accounts/(login|onetap|two_factor|confirm_email|password|suspended)|challenge|checkpoint|auth_platform|privacy/consent|consent)(/|$)"#, options: .regularExpression) != nil
+                if !allowedHost || !(chat || auth) {
+                    decisionHandler(.cancel)
+                    if allowedHost && (path == "/" || path.isEmpty) {
+                        view.load(URLRequest(url: Page.inbox))
+                    } else if view.url == nil {
+                        page.failure = "Sign in with DMs only switched off, then enable it again."
+                    }
+                    return
+                }
+            }
             let domains = page.host == "x.com" ? ["x.com", "twitter.com"] :
                 [page.host == "www.instagram.com" ? "instagram.com" : "youtube.com"]
             guard domains.contains(where: { host == $0 || host.hasSuffix("." + $0) }) else {
@@ -384,16 +513,31 @@ struct Page: UIViewRepresentable {
         }
         func webView(_ view: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
             let failure = error as NSError
-            if failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled { return }
-            // WebKit reports interrupted policy changes during redirects and same-window handoffs.
-            if page.host == "x.com" && failure.domain == "WebKitErrorDomain" && failure.code == 102 {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak view, weak self] in
-                    guard let view, !view.isLoading, view.url == nil, let self,
-                          self.page.failure == nil else { return }
-                    self.page.failure = "X interrupted the redirect. Tap with two fingers and choose Check X session."
+            let cancelled = failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled
+            let interrupted = failure.domain == "WebKitErrorDomain" && failure.code == 102
+            if page.host == "x.com" && (interrupted || cancelled) {
+                // A redirect can cancel an earlier request. Never replace an active page
+                // or replay a submitted form. Only retry a blank initial navigation.
+                let attempt = generation
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self, weak view] in
+                    guard let self, let view, !self.committed, !view.isLoading,
+                          self.generation == attempt, self.page.failure == nil,
+                          view.navigationDelegate === self else { return }
+                    if !self.retried {
+                        self.retried = true
+                        self.generation += 1
+                        let request = URLRequest(url: URL(string: "https://x.com/i/flow/login")!,
+                                                 cachePolicy: .reloadIgnoringLocalCacheData,
+                                                 timeoutInterval: 25)
+                        view.load(request)
+                    } else {
+                        self.page.failure = "Pause couldn’t load the first X page. WebKit error \(failure.code)."
+                    }
                 }
                 return
             }
+            if page.inboxOnly && interrupted { return }
+            if cancelled { return }
             page.failure = error.localizedDescription
         }
     }
@@ -510,5 +654,176 @@ struct PostPanel: View {
             }.navigationTitle("Post Mode")
             .toolbar { Button("Done") { dismiss() } }
         }
+    }
+}
+
+import ActivityKit
+import UserNotifications
+
+enum Rescue {
+    static let id = "pause.instagram.rescue"
+    static func stop() async {
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: [id])
+        center.removeDeliveredNotifications(withIdentifiers: [id])
+        for activity in Activity<RescueAttributes>.activities {
+            await activity.end(nil, dismissalPolicy: .immediate)
+        }
+    }
+    static func start() async throws {
+        await stop()
+        let start = Date()
+        let deadline = start.addingTimeInterval(300)
+        let center = UNUserNotificationCenter.current()
+        let message = UNMutableNotificationContent()
+        message.title = "🛟 Pull me out"
+        message.body = "Five minutes on Instagram. Tap to return to Pause."
+        message.sound = .default
+        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 300, repeats: false)
+        let request = UNNotificationRequest(identifier: id, content: message, trigger: trigger)
+        let status = await center.notificationSettings().authorizationStatus
+        let canNotify = status == .authorized || status == .provisional
+        if canNotify { try await center.add(request) }
+        let state = RescueAttributes.ContentState(start: start, deadline: deadline)
+        do {
+            _ = try Activity.request(attributes: RescueAttributes(session: UUID()),
+                content: ActivityContent(state: state, staleDate: deadline), pushType: nil)
+        } catch {
+            if !canNotify { throw error }
+        }
+    }
+    @MainActor static func exit() {
+        PauseRouter.shared.path = []
+        NotificationCenter.default.post(name: .init(id), object: nil)
+        Task { await stop() }
+    }
+}
+
+struct StartInstagramRescue: LiveActivityIntent {
+    static var title: LocalizedStringResource = "Start Instagram Lifeline"
+    static var openAppWhenRun: Bool = false
+    func perform() async throws -> some IntentResult {
+        try await Rescue.start()
+        return .result()
+    }
+}
+struct StopInstagramRescue: LiveActivityIntent {
+    static var title: LocalizedStringResource = "Stop Instagram Lifeline"
+    static var openAppWhenRun: Bool = false
+    func perform() async throws -> some IntentResult {
+        await Rescue.stop()
+        return .result()
+    }
+}
+final class RescueDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+    func application(_ application: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        UNUserNotificationCenter.current().delegate = self
+        return true
+    }
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                withCompletionHandler completionHandler: @escaping () -> Void) {
+        Task { @MainActor in
+            if response.notification.request.identifier == Rescue.id { Rescue.exit() }
+            completionHandler()
+        }
+    }
+}
+
+private struct SafariPost: Codable, Identifiable {
+    let path: String
+    let text: String
+    var id: String { String(path.split(separator: "/").last ?? "") }
+    var author: String { String(path.split(separator: "/").first ?? "") }
+    var url: URL { URL(string: "https://x.com/" + path)! }
+    static func valid(_ rows: [Self]) -> Bool {
+        (1...8).contains(rows.count) && rows.allSatisfy {
+            $0.path.range(of: #"\A[A-Za-z0-9_]{1,15}/status/[0-9]{1,20}\z"#, options: .regularExpression) != nil && $0.text.utf8.count <= 2000
+        }
+    }
+    var topic: String {
+        let words = (author + " " + text).lowercased()
+        if ["milkmochabear","cute_sfw_memes","relationmemes","freakcuddles","monster high"].contains(where: { words.contains($0) }) { return "Her 💗" }
+        if ["animation","editor","animatic","vfx","filmmaking","leac_official","inkbenart","glitch_prod","meditatecolor","behind_pics"].contains(where: { words.contains($0) }) { return "Studio" }
+        if ["deadlock","deltarune","tobyfox","undertale","valvesoftware","fnaf","pokemon"].contains(where: { words.contains($0) }) { return "Games" }
+        return "Following"
+    }
+}
+
+private struct SafariInbox: View {
+    @Binding var pending: [SafariPost]
+    @AppStorage("safari.batch.v1") private var data = Data()
+    @Environment(\.dismiss) private var dismiss
+    @State private var message = ""
+    private var saved: [SafariPost] {
+        (try? JSONDecoder().decode([SafariPost].self, from: data)) ?? []
+    }
+    private func store(_ rows: [SafariPost]) {
+        if let encoded = try? JSONEncoder().encode(rows) { data = encoded }
+    }
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    PasteButton(payloadType: String.self) { strings in
+                        guard let raw = strings.first, raw.utf8.count < 40000,
+                              let rows = try? JSONDecoder().decode([SafariPost].self, from: Data(raw.utf8)),
+                              SafariPost.valid(rows) else {
+                            message = "Choose Copy with captions in Pause for X first."
+                            return
+                        }
+                        pending = rows
+                        message = ""
+                    }
+                    if !message.isEmpty { Text(message).font(.caption) }
+                } footer: {
+                    Text("In Safari open x.com → Page Menu → Pause for X. Select posts and open links or copy captions. Saves stay in Pause until removed.")
+                }
+                if !pending.isEmpty {
+                    Section("Review before saving") {
+                        ForEach(pending.indices, id: \.self) { i in
+                            let row = pending[i]
+                            VStack(alignment: .leading) {
+                                Text(verbatim: row.path).bold()
+                                Text(verbatim: row.text)
+                            }
+                        }
+                        Button("Save to Pause") {
+                            var rows = saved
+                            for item in pending.reversed() {
+                                let existing = rows.first { $0.id == item.id }
+                                rows.removeAll { $0.id == item.id }
+                                rows.insert(item.text.isEmpty ? (existing ?? item) : item, at: 0)
+                            }
+                            store(rows)
+                            pending = []
+                            message = "Saved"
+                        }
+                        Button("Discard", role: .cancel) { pending = [] }
+                    }
+                }
+                ForEach(["Her 💗", "Studio", "Games", "Following"], id: \.self) { group in
+                    let items = saved.filter { $0.topic == group }
+                    if !items.isEmpty {
+                        Section(group) {
+                            ForEach(items) { item in
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Text(verbatim: "@" + item.author).bold()
+                                    if !item.text.isEmpty { Text(verbatim: item.text) }
+                                    HStack {
+                                        Link("View on X ↗", destination: item.url)
+                                        Spacer()
+                                        ShareLink(item: item.url)
+                                    }.buttonStyle(.borderless)
+                                }.swipeActions {
+                                    Button("Remove", role: .destructive) { store(saved.filter { $0.id != item.id }) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("From Safari")
+            .toolbar { Button("Done") { dismiss() } }
+        }.tint(.yellow).preferredColorScheme(.dark)
     }
 }

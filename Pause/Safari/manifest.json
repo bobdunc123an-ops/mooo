@@ -1,0 +1,1 @@
+{"manifest_version":3,"name":"Pause for X","version":"1.0","description":"Choose loaded posts on X to take into Pause.","permissions":["activeTab","scripting","clipboardWrite"],"action":{"default_popup":"popup.html","default_title":"Pause for X"}}
