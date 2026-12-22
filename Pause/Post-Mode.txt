@@ -1,0 +1,11 @@
+Windows and Sideloadly edition
+Upload only Pause.swift and Filter.js to the existing Pause folder on GitHub. Rebuild and reinstall using the same account. Launch Pause once.
+
+Replace each previous unconditional redirect in Shortcuts > Automation. Use App > Is Opened > Run Immediately for one original app per automation.
+1. Add Should Open Pause and select the matching service.
+2. Add If and use the result from Should Open Pause as a true Boolean condition.
+3. Inside If, add Open Instagram in Pause (or the matching YouTube or X action).
+4. Leave Otherwise empty. End If. Remove any old unconditional Open action.
+5. Repeat for each app. Test normal redirection first.
+
+Open Post Mode from Pause home. Choose one service and start the window, then open the original app. Five minutes are deducted immediately from its daily hour. After expiry the next open redirects again. This version cannot block continued use in an already-open native app. Disable duplicate automations if they redirect during Post Mode.
